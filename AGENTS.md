@@ -25,6 +25,8 @@ Run every step to the end in one go; the user reviews the finished problem.
 7. Verify: every tier of `solution.ipynb`, pasted in as `answer()`, gets PASS; the blank `draft.py` gets FAIL with the missing-`return` hint; deliberately buggy drafts each get FAIL.
 8. Delete the `report-*.md` files the verification produced, and leave `draft.py` blank.
 
+Look up references on the web when needed (e.g. the Crash Course taxonomy for tags); they inform the problem, but everything is still written in our own words.
+
 Shared judging logic lives in the root `harness.py`; a problem folder holds only `PROBLEM.md`, `solution.ipynb`, `draft.py` and `judge.py`.
 
 ## Solution tiers
