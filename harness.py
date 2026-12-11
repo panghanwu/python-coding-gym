@@ -7,13 +7,15 @@ Inside a problem folder:
     python judge.py other.py   # grade answer() in another file
 
 The judge runs the hand-written cases, then seeded random cases checked against a trusted
-reference. When every case passes, it measures the time and peak memory of one call at the largest
-allowed input. The result is printed and saved, together with the graded source code,
+reference. answer() runs in a worker process, so a call over TIME_LIMIT can be stopped; grading
+ends there. When every case passes, it measures the time and peak memory of one call at the
+largest allowed input. The result is printed and saved, together with the graded source code,
 as report-YYMMDDHHMMSS.md in the problem folder.
 """
 import collections.abc
 import gc
 import math
+import multiprocessing
 import os
 import pickle
 import platform
@@ -37,6 +39,7 @@ from rich.text import Text
 
 FUNCTION = 'answer'  # the function every draft defines
 SEED = 3345678
+TIME_LIMIT = 30  # seconds one call of answer() may take before grading stops
 
 # Timing knobs, in seconds
 TIMING_BUDGET = 0.02  # repeat a call until this much call time accumulates
@@ -94,6 +97,8 @@ def run(
             plain Python values, then requires equal values of the same type: 1.0 or True does
             not count as 1.
     """
+    if multiprocessing.current_process().name != 'MainProcess':
+        return  # the grading worker re-imports judge.py on start-up; only the parent judges
     check = check or _same
     here = Path(sys.argv[0]).resolve().parent
     target = _target(sys.argv[1:], here)
@@ -120,7 +125,7 @@ def run(
         _abort(f'{target.name} has no function named {FUNCTION}()')
 
     with console.status(f'Grading {FUNCTION}() in {target.name} ...'):
-        outcome = _grade(fn, all_cases, check, target)
+        outcome = _grade(all_cases, check, target)
         if not outcome.failed:
             inputs = generate(np.random.default_rng([SEED, sizes[1]]), sizes[1])
             outcome.rows = [
@@ -175,34 +180,64 @@ def _clone(inputs: dict[str, Any]) -> dict[str, Any]:
 
 # Grading
 
-def _grade(fn, cases: Sequence[Case], check, target: Path) -> _Outcome:
-    """Run every case; describe the first failure as soon as it happens."""
+def _grade(cases: Sequence[Case], check, target: Path) -> _Outcome:
+    """Run every case in a worker process; keep the first failure, stop at the time limit."""
     passed, heading, rows = 0, 'Performance', []
-    for number, case in enumerate(cases, start=1):
-        note = f' ({case.note})' if case.note else ''
-        try:
-            got = fn(**_clone(case.inputs))
-        except Exception as error:
-            if not rows:
-                heading = f'Runtime error on case {number}{note}'
-                rows = [('input', _show_inputs(case.inputs))] + _error_rows(error, target)
-            continue
-        try:
-            correct = check(got, case.expected, case.inputs)
-        except Exception:
-            correct = False
-        if correct:
-            passed += 1
-        elif not rows:
-            # Render now: answer() may keep mutating `got` in later calls
-            heading = f'Wrong answer on case {number}{note}'
-            rows = [('input', _show_inputs(case.inputs)),
-                    ('expected', _show(case.expected)),
-                    ('got', _show(got))]
-            hint = _safe_hint(got, case.expected)
-            if hint:
-                rows.append(('hint', hint))
+    channel, worker_end = multiprocessing.Pipe()
+    worker = multiprocessing.Process(target=_worker, args=(worker_end, target, check), daemon=True)
+    worker.start()
+    worker_end.close()  # keep only the worker's copy open, so its death reads as EOFError here
+    try:
+        channel.recv()  # the worker has loaded answer()
+        for number, case in enumerate(cases, start=1):
+            note = f' ({case.note})' if case.note else ''
+            channel.send(case)
+            if not channel.poll(TIME_LIMIT):
+                if not rows:
+                    heading = f'Time limit exceeded on case {number}{note}'
+                    rows = [('input', _show_inputs(case.inputs)), ('limit', f'{TIME_LIMIT} s per call')]
+                else:
+                    rows.append(('limit', f'case {number}{note} took over {TIME_LIMIT} s'))
+                rows.append(('ran', f'{number - 1}/{len(cases)} cases, then grading stopped'))
+                return _Outcome(passed, len(cases), heading, rows, failed=True)
+            failure = channel.recv()
+            if failure is None:
+                passed += 1
+            elif not rows:
+                kind, rows = failure
+                heading = f'{kind} on case {number}{note}'
+    except EOFError:
+        _abort(f'the grading process stopped unexpectedly: does {FUNCTION}() exit Python?')
+    finally:
+        worker.kill()
     return _Outcome(passed, len(cases), heading, rows, failed=passed < len(cases))
+
+
+def _worker(channel, target: Path, check) -> None:
+    """Load answer(), then judge each case the parent sends until it kills this process."""
+    fn = runpy.run_path(str(target), run_name='__draft__')[FUNCTION]
+    channel.send('ready')
+    while True:
+        channel.send(_judge(fn, channel.recv(), check, target))
+
+
+def _judge(fn, case: Case, check, target: Path) -> tuple[str, list[tuple[str, str]]] | None:
+    """None when answer() gets the case right, else the kind of failure and its rows."""
+    try:
+        got = fn(**_clone(case.inputs))
+    except Exception as error:
+        return 'Runtime error', [('input', _show_inputs(case.inputs))] + _error_rows(error, target)
+    try:
+        if check(got, case.expected, case.inputs):
+            return None
+    except Exception:
+        pass
+    # Render now: answer() may keep mutating `got` in later calls
+    rows = [('input', _show_inputs(case.inputs)), ('expected', _show(case.expected)), ('got', _show(got))]
+    hint = _safe_hint(got, case.expected)
+    if hint:
+        rows.append(('hint', hint))
+    return 'Wrong answer', rows
 
 
 def _normalize(value: Any) -> Any:
